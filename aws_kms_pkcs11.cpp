@@ -1,5 +1,7 @@
 #include <assert.h>
+#include <errno.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -78,7 +80,26 @@ static std::once_flag g_aws_init_once;
 static vector<AwsKmsSlot>* slots = NULL;
 static vector<CkSession*>* active_sessions = NULL;
 
-static CK_RV load_config(json_object** config) {
+// fopen reports ENOENT or ENOTDIR both for a path that does not exist and for
+// one broken by a dangling symlink or a file where a directory should be. The
+// path is absent only when its deepest existing ancestor is a real directory.
+static bool config_path_absent(const string& path) {
+    struct stat st;
+    string p = path;
+    while (true) {
+        if (lstat(p.c_str(), &st) == 0) {
+            return p != path && S_ISDIR(st.st_mode);
+        }
+        string::size_type slash = p.find_last_of('/');
+        if (slash == string::npos || slash == 0) {
+            return true;
+        }
+        p = p.substr(0, slash);
+    }
+}
+
+static CK_RV load_config(json_object** config, bool* from_file) {
+    *from_file = false;
     vector<string> config_paths;
     config_paths.push_back("/etc/aws-kms-pkcs11/config.json");
 
@@ -103,8 +124,14 @@ static CK_RV load_config(json_object** config) {
 
         FILE* f = fopen(path.c_str(), "r");
         if (f == NULL) {
-            debug("Skipping config because we couldn't open the file.");
-            continue;
+            int open_errno = errno;
+            if ((open_errno == ENOENT || open_errno == ENOTDIR) && config_path_absent(path)) {
+                debug("Skipping config because the file does not exist.");
+                continue;
+            }
+            debug("Failed to open config %s: %s (a broken symlink or a non-directory in the path also fails)",
+                  path.c_str(), strerror(open_errno));
+            return CKR_FUNCTION_FAILED;
         }
 
         fseek(f, 0L, SEEK_END);
@@ -130,12 +157,15 @@ static CK_RV load_config(json_object** config) {
         json_tokener_free(tok);
         free(buffer);
 
-        if (conf != NULL) {
-            *config = conf;
-            return CKR_OK;
-        } else {
+        if (conf == NULL) {
+            // A config file that exists but does not parse must not fall
+            // through to a lower-precedence file or to listing every key.
             debug("Failed to parse config %s: %s", path.c_str(), json_tokener_error_desc(errval));
+            return CKR_FUNCTION_FAILED;
         }
+        *config = conf;
+        *from_file = true;
+        return CKR_OK;
     }
     *config = json_object_new_object();
     return CKR_OK;
@@ -174,7 +204,8 @@ CK_RV C_Initialize(CK_VOID_PTR pInitArgs) {
     });
 
     json_object* config = NULL;
-    CK_RV res = load_config(&config);
+    bool config_from_file = false;
+    CK_RV res = load_config(&config, &config_from_file);
     if (res != CKR_OK || config == NULL) {
         debug("Failed to load config.");
         return res;
@@ -244,13 +275,25 @@ CK_RV C_Initialize(CK_VOID_PTR pInitArgs) {
                         debug("Failed to parse certificate for slot: %s", label.c_str());
                     }
                 }
+                if (kms_key_id.empty()) {
+                    debug("Skipping slot %s because it has no kms_key_id.", label.c_str());
+                    if (certificate != NULL) {
+                        X509_free(certificate);
+                    }
+                    continue;
+                }
                 slots->push_back(AwsKmsSlot(label, kms_key_id, aws_region, certificate));
             }
         }
     }
     json_object_put(config);
 
-    if (slots->size() == 0) {
+    if (slots->size() == 0 && config_from_file) {
+        // Listing every key is the documented behavior only when no config
+        // file exists; a file that defines no slots is a configuration error.
+        debug("The config file defines no slots; refusing to list all keys.");
+        result = CKR_FUNCTION_FAILED;
+    } else if (slots->size() == 0) {
         debug("No KMS key ids configured; listing all keys.");
         Aws::Client::ClientConfiguration awsConfig = create_aws_config(glob_aws_region);
 
@@ -278,7 +321,9 @@ CK_RV C_Initialize(CK_VOID_PTR pInitArgs) {
     }
 
     if (slots->size() == 0) {
-        debug("No slots were configured and no KMS keys could be listed via an API call.");
+        if (result == CKR_OK) {
+            debug("No slots were configured and no KMS keys could be listed via an API call.");
+        }
         result = CKR_FUNCTION_FAILED;
     } else {
         debug("Configured slots:");
