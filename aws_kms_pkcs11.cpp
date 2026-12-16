@@ -535,6 +535,7 @@ CK_RV C_GetMechanismInfo(CK_SLOT_ID slotID, CK_MECHANISM_TYPE type, CK_MECHANISM
     CK_ULONG keySize = 0;
     switch (type) {
     case CKM_RSA_PKCS:
+    case CKM_RSA_PKCS_PSS:
         switch(slot.GetKeySpec()) {
         case Aws::KMS::Model::KeySpec::RSA_2048:
             keySize = 2048;
@@ -600,9 +601,9 @@ CK_RV C_GetMechanismList(CK_SLOT_ID slotID, CK_MECHANISM_TYPE_PTR pMechanismList
         return CKR_ARGUMENTS_BAD;
     }
 #ifdef AWS_KMS_PKCS11_HAVE_ML_DSA
-    const CK_ULONG mech_count = 3;
+    const CK_ULONG mech_count = 4;
 #else
-    const CK_ULONG mech_count = 2;
+    const CK_ULONG mech_count = 3;
 #endif
     if (pMechanismList != NULL) {
         if (*pulCount < mech_count) {
@@ -611,8 +612,9 @@ CK_RV C_GetMechanismList(CK_SLOT_ID slotID, CK_MECHANISM_TYPE_PTR pMechanismList
         }
         pMechanismList[0] = CKM_RSA_PKCS;
         pMechanismList[1] = CKM_ECDSA;
+        pMechanismList[2] = CKM_RSA_PKCS_PSS;
 #ifdef AWS_KMS_PKCS11_HAVE_ML_DSA
-        pMechanismList[2] = CKM_ML_DSA;
+        pMechanismList[3] = CKM_ML_DSA;
 #endif
     }
     *pulCount = mech_count;
@@ -805,6 +807,10 @@ CK_RV C_SignInit(CK_SESSION_HANDLE hSession, CK_MECHANISM_PTR pMechanism, CK_OBJ
     }
     if (hKey != PRIVATE_KEY_HANDLE) {
         return CKR_OBJECT_HANDLE_INVALID;
+    }
+    if (pMechanism->mechanism == CKM_RSA_PKCS_PSS
+        && (pMechanism->pParameter == NULL_PTR || pMechanism->ulParameterLen != sizeof(CK_RSA_PKCS_PSS_PARAMS))) {
+        return CKR_MECHANISM_PARAM_INVALID;
     }
     session->sign_mechanism = pMechanism->mechanism;
 
@@ -1017,6 +1023,19 @@ CK_RV C_Sign(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData, CK_ULONG ulDataLen, 
             }
             break;
         case CKM_RSA_PKCS_PSS:
+            // AWS KMS RSASSA_PSS_SHA_* always uses MGF1 with the same hash and a
+            // salt as long as the digest. Refuse other parameters instead of
+            // returning a signature the caller would not be able to verify.
+            {
+                const CK_MECHANISM_TYPE h = session->pss_params.hashAlg;
+                const CK_ULONG hlen = h == CKM_SHA256 ? 32 : h == CKM_SHA384 ? 48 : h == CKM_SHA512 ? 64 : 0;
+                const CK_RSA_PKCS_MGF_TYPE mgf = h == CKM_SHA256 ? CKG_MGF1_SHA256 : h == CKM_SHA384 ? CKG_MGF1_SHA384 : CKG_MGF1_SHA512;
+                if (hlen == 0 || session->pss_params.mgf != mgf || session->pss_params.sLen != hlen) {
+                    debug("Unsupported PSS parameters: hash %lu, mgf %lu, sLen %lu (AWS KMS needs MGF1 with the same hash and sLen = hash length)",
+                          (unsigned long)h, (unsigned long)session->pss_params.mgf, (unsigned long)session->pss_params.sLen);
+                    return CKR_MECHANISM_PARAM_INVALID;
+                }
+            }
             if (session->pss_params.hashAlg == CKM_SHA256) {
                     if (ulDataLen > 32) {
                     debug("Data too large (%d) for requested PSS hash algorithm %d", ulDataLen, session->pss_params.hashAlg);
