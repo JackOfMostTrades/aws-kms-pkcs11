@@ -121,6 +121,80 @@ CK_RV getCommonAttributeValue(AwsKmsSlot& slot, CK_ATTRIBUTE_TYPE attr, CK_VOID_
     return CKR_OK;
 }
 
+// ML-DSA public key object (PKCS#11 v3.2: CKO_PUBLIC_KEY with CKA_PARAMETER_SET
+// and the raw public key in CKA_VALUE). Consumers such as pkcs11-provider read the
+// ML-DSA public value only from a public key object associated with the private
+// key by CKA_ID; without it, matching the key with its certificate fails.
+CK_BBOOL slotHasMlDsaKey(AwsKmsSlot& slot) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    Aws::Utils::ByteBuffer key_data = slot.GetPublicKeyData();
+    if (key_data.GetLength() == 0) {
+        return CK_FALSE;
+    }
+    const unsigned char* pubkey_bytes = key_data.GetUnderlyingData();
+    EVP_PKEY* pkey = d2i_PUBKEY(NULL, &pubkey_bytes, key_data.GetLength());
+    if (pkey == NULL) {
+        return CK_FALSE;
+    }
+    CK_BBOOL ret = (EVP_PKEY_is_a(pkey, "ML-DSA-44") || EVP_PKEY_is_a(pkey, "ML-DSA-65")
+                    || EVP_PKEY_is_a(pkey, "ML-DSA-87")) ? CK_TRUE : CK_FALSE;
+    EVP_PKEY_free(pkey);
+    return ret;
+#else
+    return CK_FALSE;
+#endif
+}
+
+CK_RV getMlDsaPublicKeyAttributeValue(AwsKmsSlot& slot, CK_ATTRIBUTE_TYPE attr, CK_VOID_PTR pValue, CK_ULONG_PTR pulValueLen) {
+    if (!slotHasMlDsaKey(slot)) {
+        return CKR_OBJECT_HANDLE_INVALID;
+    }
+    switch (attr) {
+        case CKA_CLASS: {
+            CK_OBJECT_CLASS obj_class = CKO_PUBLIC_KEY;
+            return copyAttribute(pValue, pulValueLen, &obj_class, sizeof(CK_OBJECT_CLASS));
+        }
+        case CKA_KEY_TYPE: {
+            CK_KEY_TYPE key_type = CKK_ML_DSA;
+            return copyAttribute(pValue, pulValueLen, &key_type, sizeof(CK_KEY_TYPE));
+        }
+        case CKA_VERIFY:
+            return copyBoolAttribute(pValue, pulValueLen, CK_TRUE);
+        case CKA_PRIVATE:
+        case CKA_MODIFIABLE:
+            return copyBoolAttribute(pValue, pulValueLen, CK_FALSE);
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        case CKA_VALUE: {
+            Aws::Utils::ByteBuffer key_data = slot.GetPublicKeyData();
+            const unsigned char* pubkey_bytes = key_data.GetUnderlyingData();
+            EVP_PKEY* pkey = d2i_PUBKEY(NULL, &pubkey_bytes, key_data.GetLength());
+            if (pkey == NULL) {
+                return CKR_FUNCTION_FAILED;
+            }
+            size_t len = 0;
+            if (EVP_PKEY_get_raw_public_key(pkey, NULL, &len) != 1 || len == 0) {
+                EVP_PKEY_free(pkey);
+                return CKR_FUNCTION_FAILED;
+            }
+            unsigned char* raw = (unsigned char*)OPENSSL_malloc(len);
+            if (raw == NULL) {
+                EVP_PKEY_free(pkey);
+                return CKR_HOST_MEMORY;
+            }
+            CK_RV ret = CKR_FUNCTION_FAILED;
+            if (EVP_PKEY_get_raw_public_key(pkey, raw, &len) == 1) {
+                ret = copyAttribute(pValue, pulValueLen, raw, len);
+            }
+            OPENSSL_free(raw);
+            EVP_PKEY_free(pkey);
+            return ret;
+        }
+#endif
+        default:
+            return getCommonAttributeValue(slot, attr, pValue, pulValueLen);
+    }
+}
+
 CK_RV getKmsKeyAttributeValue(AwsKmsSlot& slot, CK_ATTRIBUTE_TYPE attr, CK_VOID_PTR pValue, CK_ULONG_PTR pulValueLen) {
     /* Not *all* attributes need this but most of them do, so do it once here */
     Aws::Utils::ByteBuffer key_data = slot.GetPublicKeyData();
