@@ -46,8 +46,9 @@ static_assert(sizeof(CK_OBJECT_HANDLE) >= sizeof(void*), "Object handles are not
 
 static const CK_OBJECT_HANDLE PRIVATE_KEY_HANDLE = 1;
 static const CK_OBJECT_HANDLE CERTIFICATE_HANDLE = 2;
+static const CK_OBJECT_HANDLE PUBLIC_KEY_HANDLE = 3;   // only for ML-DSA keys
 static const CK_OBJECT_HANDLE FIRST_OBJECT_HANDLE = PRIVATE_KEY_HANDLE;
-static const CK_OBJECT_HANDLE LAST_OBJECT_HANDLE = CERTIFICATE_HANDLE;
+static const CK_OBJECT_HANDLE LAST_OBJECT_HANDLE = PUBLIC_KEY_HANDLE;
 
 typedef struct _session {
     CK_SLOT_ID slot_id;
@@ -648,6 +649,9 @@ static CK_BBOOL has_object(AwsKmsSlot& slot, CK_OBJECT_HANDLE idx) {
         case CERTIFICATE_HANDLE:
             return slot.GetCertificate() != NULL;
             break;
+        case PUBLIC_KEY_HANDLE:
+            return slotHasMlDsaKey(slot);
+            break;
     }
 
     return CK_FALSE;
@@ -659,6 +663,8 @@ static CK_RV getAttributeForObject(AwsKmsSlot& slot, CK_OBJECT_HANDLE idx, CK_AT
             return getKmsKeyAttributeValue(slot, attr, pValue, pulValueLen);
         case CERTIFICATE_HANDLE:
             return getCertificateAttributeValue(slot, attr, pValue, pulValueLen);
+        case PUBLIC_KEY_HANDLE:
+            return getMlDsaPublicKeyAttributeValue(slot, attr, pValue, pulValueLen);
     }
 
     return CKR_OBJECT_HANDLE_INVALID;
@@ -693,7 +699,8 @@ static CK_BBOOL matches_template(CkSession* session, AwsKmsSlot& slot, CK_OBJECT
         if (attr.type == CKA_CLASS) {
             CK_OBJECT_CLASS match = *((CK_OBJECT_CLASS*)attr.pValue);
             CK_OBJECT_CLASS actual = *((CK_OBJECT_CLASS*)buffer);
-            if (match == CKO_PUBLIC_KEY && (actual == CKO_PUBLIC_KEY || actual == CKO_PRIVATE_KEY)) {
+            // ML-DSA keys have a real public key object (PUBLIC_KEY_HANDLE): no stand-in
+            if (match == CKO_PUBLIC_KEY && (actual == CKO_PUBLIC_KEY || (actual == CKO_PRIVATE_KEY && !slotHasMlDsaKey(slot)))) {
                 free(buffer);
                 continue;
             }
